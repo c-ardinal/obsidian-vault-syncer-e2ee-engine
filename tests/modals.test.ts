@@ -681,6 +681,33 @@ describe("recovery screen", () => {
         expect(m.isOpen).toBe(false);
     });
 
+    it("keeps both rebuild buttons off while a rebuild runs, whatever is typed meanwhile", async () => {
+        const { ctx, raw } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: false });
+        let finish = () => {};
+        raw.migrationService.runMigration.mockImplementationOnce(() => new Promise<void>((r) => (finish = r)));
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "lock-missing").open();
+        await settle();
+        const details = body().querySelector("details") as HTMLElement;
+        const addon = buttonIn(details, "e2eeRecoverRebuildAddonButton");
+        const plain = buttonIn(details, "e2eeRecoverRebuildPlainButton");
+        const [pw, confirm] = [...details.querySelectorAll("input[type=password]")];
+        await type(pw, GOOD);
+        await type(confirm, GOOD);
+        await toggle(details.querySelector("input[type=checkbox]")!, true);
+        void press(addon);
+        await settle();
+
+        await type(pw, GOOD + "x");
+        await type(confirm, GOOD + "x");
+        expect(addon.disabled).toBe(true);
+        expect(plain.disabled).toBe(true);
+        await press(plain);
+        expect(raw.migrationService.startRebuild).toHaveBeenCalledTimes(1);
+        finish();
+        await settle();
+    });
+
     it("can build the vault anew without the add-on, and this device follows", async () => {
         const { ctx, raw, notices } = makeCtx();
         raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "none", copy: false });

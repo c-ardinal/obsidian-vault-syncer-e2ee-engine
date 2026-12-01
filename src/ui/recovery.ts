@@ -269,10 +269,12 @@ export class E2EEVaultRecoveryModal extends Modal {
         let pw = "";
         let confirm = "";
         const buttons: ButtonComponent[] = [];
+        // While a rebuild runs, no input may start a second one
+        let running = false;
         const update = () => {
             const pwOk = isPasswordAcceptable(pw, this.ctx.checkPasswordStrength) && pw === confirm;
-            buttons[0]?.setDisabled(!understood || !pwOk);
-            buttons[1]?.setDisabled(!understood);
+            buttons[0]?.setDisabled(running || !understood || !pwOk);
+            buttons[1]?.setDisabled(running || !understood);
         };
         if (!empty) {
             new Setting(details).setName(this.t("e2eeRecoverRebuildUnderstood")).addToggle((tg) =>
@@ -305,8 +307,10 @@ export class E2EEVaultRecoveryModal extends Modal {
         const progress = new RunProgress(this, details);
         const showError = createErrorLine(details);
         const run = async (target: "addon" | "plain") => {
+            if (running) return;
+            running = true;
             showError("");
-            for (const b of buttons) b.setDisabled(true);
+            update();
             try {
                 const hashed = target === "addon" ? await hashPassword(pw) : null;
                 this.ctx.setCurrentTrigger("migration");
@@ -329,6 +333,8 @@ export class E2EEVaultRecoveryModal extends Modal {
             } catch (e) {
                 await this.ctx.log(`E2EE: rebuilding the vault failed: ${formatError(e)}`, "error");
                 showError(`${this.t("e2eeRecoverFailed")} ${formatError(e)}`);
+            } finally {
+                running = false;
                 update();
             }
         };
@@ -399,7 +405,9 @@ export class E2EEStopModal extends Modal {
         let password = "";
         let understood = false;
         let button: ButtonComponent | null = null;
-        const update = () => button?.setDisabled(!understood || password.length === 0);
+        // While the vault is converted, no input may start a second run
+        let running = false;
+        const update = () => button?.setDisabled(running || !understood || password.length === 0);
         addPasswordInput({
             container: contentEl,
             t,
@@ -424,13 +432,14 @@ export class E2EEStopModal extends Modal {
                 .setWarning()
                 .setDisabled(true)
                 .onClick(async () => {
+                    if (running) return;
+                    running = true;
                     showError("");
-                    btn.setDisabled(true);
+                    update();
                     try {
                         const blob = await this.ctx.vaultLockService.downloadLockFile();
                         if (!(await this.ctx.cryptoEngine.verifyPassword(blob, await hashPassword(password)))) {
                             showError(t("e2eeUnlockFailed"));
-                            update();
                             return;
                         }
                         this.ctx.setCurrentTrigger("migration");
@@ -443,6 +452,8 @@ export class E2EEStopModal extends Modal {
                     } catch (e) {
                         await this.ctx.log(`E2EE: stopping the add-on failed: ${formatError(e)}`, "error");
                         showError(`${t("e2eeRecoverFailed")} ${formatError(e)}`);
+                    } finally {
+                        running = false;
                         update();
                     }
                 });
