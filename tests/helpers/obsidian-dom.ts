@@ -90,6 +90,10 @@ export class ButtonComponent {
         this.buttonEl.classList.add("mod-cta");
         return this;
     }
+    setWarning() {
+        this.buttonEl.classList.add("mod-warning");
+        return this;
+    }
     setDisabled(d: boolean) {
         this.buttonEl.disabled = d;
         return this;

@@ -267,3 +267,55 @@ describe("Chunked format through the engine API", () => {
         expect(same(await km.decryptChunked(await km.encryptChunked(plain)))).toBe(true);
     });
 });
+
+/**
+ * What the recovery screen relies on: telling a damaged lock from a wrong
+ * password, and checking a password or a recovery code against the vault's
+ * files without touching the engine that is open here.
+ */
+describe("Probes for the recovery screen", () => {
+    const password = "probe-password-123";
+
+    it("tells a damaged lock from one that only needs the right password", async () => {
+        const km = new MasterKeyManager();
+        const blob = await km.initializeNewVault(password);
+        expect(km.isLockFormatValid(blob)).toBe(true);
+        expect(km.isLockFormatValid("")).toBe(false);
+        expect(km.isLockFormatValid("VSL2:")).toBe(false);
+        expect(km.isLockFormatValid("VSL2:not base64!")).toBe(false);
+        expect(km.isLockFormatValid(blob.slice(0, 20))).toBe(false);
+    });
+
+    it("probeLock opens a lock in a separate engine and leaves this one as it was", async () => {
+        const open = new MasterKeyManager();
+        const blob = await open.initializeNewVault(password);
+        const other = await new MasterKeyManager().initializeNewVault("other-password-456");
+        const data = new TextEncoder().encode("hello").buffer;
+        const encrypted = await open.encryptToBlob(data);
+
+        const probe = await open.probeLock(blob, password);
+        expect(new TextDecoder().decode(await probe.decryptFromBlob(encrypted))).toBe("hello");
+        await expect(open.probeLock(other, password)).rejects.toThrow();
+        // The engine that is open here still decrypts
+        expect(open.isUnlocked()).toBe(true);
+        expect(new TextDecoder().decode(await open.decryptFromBlob(encrypted))).toBe("hello");
+    });
+
+    it("probeRecoveryCode holds the code's key; a malformed code is refused", async () => {
+        const km = new MasterKeyManager();
+        await km.initializeNewVault(password);
+        const code = await km.exportRecoveryCode();
+        const encrypted = await km.encryptToBlob(new TextEncoder().encode("hi").buffer);
+        const probe = await km.probeRecoveryCode(code);
+        expect(new TextDecoder().decode(await probe.decryptFromBlob(encrypted))).toBe("hi");
+        await expect(km.probeRecoveryCode("short")).rejects.toThrow();
+    });
+
+    it("lockVault forgets the key", async () => {
+        const km = new MasterKeyManager();
+        await km.initializeNewVault(password);
+        km.lockVault();
+        expect(km.isUnlocked()).toBe(false);
+        await expect(km.exportRecoveryCode()).rejects.toThrow();
+    });
+});

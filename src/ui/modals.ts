@@ -8,35 +8,10 @@ import {
     createAsciiWarning,
     renderStrengthIndicator,
 } from "./password-field";
+import { createErrorLine, formatError, setTextWithBreaks } from "./dialog-parts";
+import { recoverySituation, recoverWithCheckedCode, type RecoverySituation } from "./recovery-checks";
 
-/**
- * A line inside a dialog for the answer to what the user just did (wrong
- * password, lock file unreadable). It does not depend on the plugin's notice
- * settings, so a failure is never silent.
- */
-function createErrorLine(container: HTMLElement): (text: string) => void {
-    const el = container.createDiv({ cls: "mod-warning" });
-    el.setAttribute("role", "alert");
-    el.style.display = "none";
-    return (text: string) => {
-        el.setText(text);
-        el.style.display = text ? "" : "none";
-    };
-}
-
-/** Set text content with \n → line breaks */
-function setTextWithBreaks(el: HTMLElement, text: string): void {
-    el.empty();
-    const lines = text.split("\n");
-    lines.forEach((line, i) => {
-        if (i > 0) el.createEl("br");
-        el.appendText(line);
-    });
-}
-
-function formatError(e: unknown): string {
-    return e instanceof Error ? e.message : String(e);
-}
+export { createErrorLine, formatError, setTextWithBreaks };
 
 /**
  * Migration Setup Modal
@@ -328,10 +303,39 @@ export class E2EEUnlockModal extends Modal {
         this.autoUnlock = !!this.ctx.settings?.e2eeAutoUnlock;
     }
 
+    /** Closes this dialog and opens the calm recovery screen instead */
+    private toRecovery(situation: RecoverySituation): void {
+        this.close();
+        void this.ctx.cryptoEngine.showRecoveryOptionsModal(this.ctx, situation);
+    }
+
+    /**
+     * The cloud vault cannot be unlocked the usual way (no lock, damaged lock,
+     * no longer uses the add-on): the recovery screen comes up instead of a
+     * password field that can never succeed. Offline: the usual dialog stays.
+     */
+    private async checkSituation(): Promise<void> {
+        let situation: RecoverySituation | null = null;
+        try {
+            situation = await recoverySituation(this.ctx);
+        } catch {
+            return;
+        }
+        if (situation && this.opened) this.toRecovery(situation);
+    }
+
+    private opened = false;
+
+    onClose() {
+        this.opened = false;
+    }
+
     onOpen() {
         const { contentEl } = this;
+        this.opened = true;
         contentEl.empty();
         contentEl.createEl("h2", { text: this.ctx.t("e2eeUnlockTitle") });
+        void this.checkSituation();
         this.passwordInput = addPasswordInput({
             container: contentEl,
             t: (k) => this.ctx.t(k),
@@ -362,9 +366,19 @@ export class E2EEUnlockModal extends Modal {
                     try {
                         blob = await this.ctx.vaultLockService.downloadLockFile();
                     } catch (e) {
-                        // The lock file could not be read (offline): the password was not checked
+                        // No lock on the cloud: the recovery screen says what happened
+                        // and offers the ways out. Otherwise offline: nothing was checked.
+                        const situation = await recoverySituation(this.ctx).catch(() => null);
+                        if (situation) {
+                            this.toRecovery(situation);
+                            return;
+                        }
                         showError(`${this.ctx.t("e2eeRecoveryVerifyError")} ${formatError(e)}`);
                         console.error(e);
+                        return;
+                    }
+                    if (!this.ctx.cryptoEngine.isLockFormatValid(blob)) {
+                        this.toRecovery("lock-damaged");
                         return;
                     }
                     try {
@@ -415,12 +429,38 @@ export class E2EEUnlockModal extends Modal {
                         this.close();
                         this.ctx.refreshSettingsUI?.();
                     } catch (e) {
+                        // The password may open this device's copy of the lock but not
+                        // the cloud's (changed on another device, or the cloud's copy
+                        // is damaged): the recovery screen offers the copy back.
+                        if (await this.opensLocalCopy(blob)) {
+                            this.toRecovery("lock-mismatch");
+                            return;
+                        }
                         showError(this.ctx.t("e2eeUnlockFailed"));
                         await this.ctx.notify("e2eeUnlockFailed");
                         console.error(e);
                     }
                 }),
         );
+        // Forgot the password, or the usual way does not work: every other way
+        const other = contentEl.createEl("p", { cls: "vault-syncer-recover-link" });
+        const link = other.createEl("a", { text: this.ctx.t("e2eeUnlockOtherWays"), href: "#" });
+        link.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            this.toRecovery("password-unknown");
+        });
+    }
+
+    /** The password opens this device's copy of the lock, and the copy differs from the cloud's */
+    private async opensLocalCopy(cloudBlob: string): Promise<boolean> {
+        try {
+            const copy = await this.ctx.vaultLockService.loadCopy();
+            if (!copy || copy === cloudBlob) return false;
+            await this.ctx.cryptoEngine.probeLock(copy, await hashPassword(this.password));
+            return true;
+        } catch {
+            return false;
+        }
     }
 }
 
@@ -785,6 +825,7 @@ export class E2EERecoveryImportModal extends Modal {
                 });
             });
 
+        const showError = createErrorLine(contentEl);
         // Restore button
         new Setting(contentEl).addButton((btn) => {
             this.restoreBtn = btn;
@@ -794,31 +835,27 @@ export class E2EERecoveryImportModal extends Modal {
                 .onClick(async () => {
                     btn.setDisabled(true);
                     btn.setButtonText("...");
+                    showError("");
                     try {
-                        const newBlob = await this.ctx.cryptoEngine.recoverFromCode(
-                            this.recoveryCode, this.newPassword,
+                        // Written into the lock only when the code opens the vault's files:
+                        // a wrong code would leave every device unable to open the vault.
+                        const result = await recoverWithCheckedCode(
+                            this.ctx, this.recoveryCode, this.newPassword,
                         );
-
-                        await this.ctx.vaultLockService.uploadLockFile(newBlob);
-
-                        // Replace the saved password only when auto-unlock is on
-                        if (this.ctx.settings.e2eeAutoUnlock && this.ctx.secureStorage) {
-                            try {
-                                const hashedPassword = await hashPassword(this.newPassword);
-                                await this.ctx.secureStorage.setExtraSecret(
-                                    "e2ee-password", hashedPassword,
-                                );
-                            } catch (_) { /* non-critical */ }
+                        if (result === "mismatch" || result === "invalid") {
+                            showError(this.ctx.t(
+                                result === "mismatch" ? "e2eeRecoverCodeMismatch" : "e2eeRecoverCodeInvalid",
+                            ));
+                        } else {
+                            this.close();
+                            this.ctx.refreshSettingsUI?.();
+                            return;
                         }
-
-                        await this.ctx.notify("noticeE2EERecoveryComplete");
-                        this.close();
-                        this.ctx.refreshSettingsUI?.();
                     } catch (e: unknown) {
-                        new Notice(`Recovery failed: ${formatError(e)}`);
-                        btn.setDisabled(false);
-                        btn.setButtonText(this.ctx.t("e2eeRecoveryRestoreButton"));
+                        showError(`${this.ctx.t("e2eeRecoverFailed")} ${formatError(e)}`);
                     }
+                    btn.setButtonText(this.ctx.t("e2eeRecoveryRestoreButton"));
+                    this.updateButtonState();
                 });
         });
     }

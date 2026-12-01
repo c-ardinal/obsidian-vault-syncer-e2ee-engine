@@ -35,6 +35,7 @@ import {
     E2EESetupModal,
     E2EEUnlockModal,
 } from "../src/ui/modals";
+import { E2EEStopModal, E2EEVaultRecoveryModal } from "../src/ui/recovery";
 import { hashPassword } from "../src/encryption/crypto-primitives";
 import { STRINGS } from "../src/i18n";
 import type { E2EEPluginContext } from "../src/interfaces";
@@ -44,6 +45,8 @@ if (!window.crypto?.subtle) Object.defineProperty(window, "crypto", { value: web
 const GOOD = "correct horse battery staple";
 const t = (k: string) => STRINGS.en[k] ?? `MISSING:${k}`;
 const flush = () => new Promise((r) => setTimeout(r, 0));
+/** Text shown with line breaks: its first line is what the user reads first */
+const firstLine = (k: string) => t(k).split("\n")[0];
 
 function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
     const calls: string[] = [];
@@ -66,11 +69,29 @@ function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
             verifyPassword: vi.fn(async (_blob: string, pw: string) => pw === unlockWith),
             exportRecoveryCode: vi.fn(async () => "A".repeat(43) + "="),
             getKeyFingerprint: vi.fn(async () => "ab:cd:ef"),
+            isLockFormatValid: vi.fn((blob: string) => !blob.startsWith("bad")),
+            // A probe opens a lock (or reads a code) without touching the engine
+            probeLock: vi.fn(async (blob: string, pw: string) => {
+                if (pw !== unlockWith) throw new Error("wrong password");
+                return { key: `key-of:${blob}` };
+            }),
+            probeRecoveryCode: vi.fn(async (code: string) => {
+                if (!/^[A-Za-z0-9+/]{43}=$/.test(code)) throw new Error("not a code");
+                return { key: `key-of:${code}` };
+            }),
+            lockVault: vi.fn(),
+            showRecoveryOptionsModal: vi.fn(async (c: E2EEPluginContext, situation?: string) => {
+                new E2EEVaultRecoveryModal(c.app, c, (situation ?? "password-unknown") as never).open();
+            }),
         },
         vaultLockService: {
             downloadLockFile: vi.fn(async () => "lock-blob"),
             uploadLockFile: vi.fn(async (_b: string) => {}),
+            inspectVault: vi.fn(async () => ({ lock: "present", data: "encrypted", copy: false })),
+            checkKey: vi.fn(async (_k: unknown) => "match"),
+            loadCopy: vi.fn(async (): Promise<string | null> => null),
         },
+        followPlainVault: vi.fn(async () => {}),
         secureStorage: {
             setExtraSecret: vi.fn(async (k: string, v: string) => void secrets.set(k, v)),
             removeExtraSecret: vi.fn(async (k: string) => void secrets.delete(k)),
@@ -79,6 +100,8 @@ function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
             isMigrating: false,
             currentProgress: null,
             startMigration: vi.fn(async (_pw: string) => "temp-adapter"),
+            startDecryption: vi.fn(async () => "plain-adapter"),
+            startRebuild: vi.fn(async (_t: string, _pw: string | null) => "rebuild-adapter"),
             runMigration: vi.fn(async (_a: unknown, onProgress: (p: unknown) => void) => {
                 onProgress({ current: 1, total: 2, fileName: "a.md" });
                 onProgress({ current: 2, total: 2, fileName: "b.md" });
@@ -222,9 +245,14 @@ describe("unlock dialog", () => {
     it("says so when the lock file cannot be read, without blaming the password", async () => {
         const { ctx, raw, acceptPassword } = makeCtx();
         await acceptPassword(GOOD);
+        // Offline: neither the vault nor its lock can be read
+        raw.vaultLockService.inspectVault
+            .mockRejectedValueOnce(new Error("offline"))
+            .mockRejectedValueOnce(new Error("offline"));
         raw.vaultLockService.downloadLockFile.mockRejectedValueOnce(new Error("offline"));
         const m = new E2EEUnlockModal(ctx.app, ctx);
         m.open();
+        await flush();
         const { button, passwords } = parts(m);
         await type(passwords()[0], GOOD);
         await press(button("e2eeUnlockButton"));
@@ -457,5 +485,240 @@ describe("recovery dialogs", () => {
         expect(passwords()).toEqual([]);
         expect(el.querySelector("textarea")!.value).toBe(CODE);
         expect(el.textContent).toContain(t("e2eeRecoverySetupDesc"));
+    });
+});
+
+/**
+ * The calm way back when the usual unlock cannot work: what happened, that
+ * nothing on this device is lost, and every way out. Nothing is written to
+ * the cloud unless it is checked against the vault's files first.
+ */
+describe("recovery screen", () => {
+    const CODE = "A".repeat(43) + "=";
+    const OTHER = "B".repeat(43) + "=";
+    const body = () => document.body;
+    const buttonIn = (el: HTMLElement, key: string) =>
+        [...el.querySelectorAll("button")].find((b) => b.textContent === t(key)) as HTMLButtonElement;
+    const sectionOf = (key: string) =>
+        [...body().querySelectorAll(".vault-syncer-recover-option")].find(
+            (s) => s.querySelector("h3")?.textContent === t(key),
+        ) as HTMLElement;
+    async function settle() {
+        for (let i = 0; i < 5; i++) await flush();
+    }
+
+    it("comes up instead of the unlock dialog when the cloud vault has no lock", async () => {
+        const { ctx, raw } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: true });
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        await settle();
+
+        expect(m.isOpen).toBe(false);
+        expect(body().textContent).toContain(firstLine("e2eeRecoverIntro_lock-missing"));
+        expect(body().textContent).toContain(t("e2eeRecoverSafe"));
+        // Every gentle way is offered: the copy, the recovery code, another device
+        expect(sectionOf("e2eeRecoverCopyTitle")).toBeTruthy();
+        expect(sectionOf("e2eeRecoverCodeTitle")).toBeTruthy();
+        expect(sectionOf("e2eeRecoverElsewhereTitle").textContent).toContain(t("e2eeRecoverTrashHint"));
+        // Building anew is folded away, last
+        expect(body().querySelector("details summary")?.textContent).toBe(t("e2eeRecoverRebuildSummary"));
+    });
+
+    it("says what happened when the lock is damaged", async () => {
+        const { ctx, raw, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.vaultLockService.downloadLockFile.mockResolvedValue("bad-lock");
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        await settle();
+        expect(m.isOpen).toBe(false);
+        expect(body().textContent).toContain(firstLine("e2eeRecoverIntro_lock-damaged"));
+        expect(raw.cryptoEngine.unlockVault).not.toHaveBeenCalled();
+    });
+
+    it("offers this device's copy when the password opens it but not the cloud's lock", async () => {
+        const { ctx, raw, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.cryptoEngine.unlockVault.mockRejectedValue(new Error("wrong password"));
+        raw.vaultLockService.loadCopy.mockResolvedValue("copy-blob");
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "present", data: "encrypted", copy: true });
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        await settle();
+        const { button, passwords } = parts(m);
+        await type(passwords()[0], GOOD);
+        await press(button("e2eeUnlockButton"));
+        await settle();
+
+        expect(m.isOpen).toBe(false);
+        expect(body().textContent).toContain(firstLine("e2eeRecoverIntro_lock-mismatch"));
+    });
+
+    it("links to the other ways from the unlock dialog", async () => {
+        const { ctx } = makeCtx();
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        await settle();
+        const link = m.contentEl.querySelector(".vault-syncer-recover-link a") as HTMLAnchorElement;
+        expect(link.textContent).toBe(t("e2eeUnlockOtherWays"));
+        link.click();
+        await settle();
+        expect(m.isOpen).toBe(false);
+        expect(body().textContent).toContain(t("e2eeRecoverIntro_password-unknown"));
+        // Forgot the password: the copy needs it too, so it is not offered
+        expect(sectionOf("e2eeRecoverCopyTitle")).toBeUndefined();
+    });
+
+    it("puts this device's copy back only when it opens the vault's files", async () => {
+        const { ctx, raw, notices, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: true });
+        raw.vaultLockService.loadCopy.mockResolvedValue("copy-blob");
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "lock-missing").open();
+        await settle();
+        const box = sectionOf("e2eeRecoverCopyTitle");
+        const pw = box.querySelector("input[type=password]")!;
+
+        // The vault was set up again elsewhere: the old copy must not come back
+        raw.vaultLockService.checkKey.mockResolvedValueOnce("mismatch");
+        await type(pw, GOOD);
+        await press(buttonIn(box, "e2eeRecoverCopyButton"));
+        expect(box.textContent).toContain(t("e2eeRecoverCopyMismatch"));
+        expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
+
+        await press(buttonIn(box, "e2eeRecoverCopyButton"));
+        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith("copy-blob");
+        expect(raw.cryptoEngine.unlockVault).toHaveBeenCalledWith("copy-blob", await hashPassword(GOOD));
+        expect(notices).toEqual(["noticeE2EELockRestored"]);
+    });
+
+    it("writes a new lock only with a recovery code that opens the vault's files", async () => {
+        const { ctx, raw, notices } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: false });
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "lock-missing").open();
+        await settle();
+        const box = sectionOf("e2eeRecoverCodeTitle");
+        const [pw, confirm] = [...box.querySelectorAll("input[type=password]")];
+        await type(pw, GOOD);
+        await type(confirm, GOOD);
+        const restore = buttonIn(box, "e2eeRecoveryRestoreButton");
+
+        raw.vaultLockService.checkKey.mockResolvedValueOnce("mismatch");
+        await type(box.querySelector("textarea")!, OTHER);
+        await press(restore);
+        expect(box.textContent).toContain(t("e2eeRecoverCodeMismatch"));
+        expect(raw.cryptoEngine.recoverFromCode).not.toHaveBeenCalled();
+        expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
+
+        await type(box.querySelector("textarea")!, CODE);
+        await press(restore);
+        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith(`recovered:${CODE}:${GOOD}`);
+        expect(notices).toEqual(["noticeE2EERecoveryComplete"]);
+    });
+
+    it("refuses a recovery code that does not open the vault in the recovery dialog too", async () => {
+        const { ctx, raw } = makeCtx();
+        raw.vaultLockService.checkKey.mockResolvedValue("mismatch");
+        const m = new E2EERecoveryImportModal(ctx.app, ctx);
+        m.open();
+        const { el, button, passwords } = parts(m);
+        const [pw, confirm] = passwords();
+        await type(pw, GOOD);
+        await type(confirm, GOOD);
+        await type(el.querySelector("textarea")!, OTHER);
+        await press(button("e2eeRecoveryRestoreButton"));
+
+        expect(raw.cryptoEngine.recoverFromCode).not.toHaveBeenCalled();
+        expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
+        expect(el.textContent).toContain(t("e2eeRecoverCodeMismatch"));
+        expect(m.isOpen).toBe(true);
+    });
+
+    it("builds the vault anew only after the user says they understand", async () => {
+        const { ctx, raw, notices } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: false });
+        const m = new E2EEVaultRecoveryModal(ctx.app, ctx, "lock-missing");
+        m.open();
+        await settle();
+        const details = body().querySelector("details") as HTMLElement;
+        const addon = buttonIn(details, "e2eeRecoverRebuildAddonButton");
+        const plain = buttonIn(details, "e2eeRecoverRebuildPlainButton");
+        const [pw, confirm] = [...details.querySelectorAll("input[type=password]")];
+        await type(pw, GOOD);
+        await type(confirm, GOOD);
+        expect(addon.disabled).toBe(true);
+        expect(plain.disabled).toBe(true);
+
+        await toggle(details.querySelector("input[type=checkbox]")!, true);
+        expect(plain.disabled).toBe(false);
+        await press(addon);
+        await settle();
+
+        expect(raw.migrationService.startRebuild).toHaveBeenCalledWith("addon", await hashPassword(GOOD));
+        expect(raw.migrationService.finalizeMigration).toHaveBeenCalledWith("rebuild-adapter");
+        expect(notices).toEqual(["noticeE2EERebuilt"]);
+        expect(m.isOpen).toBe(false);
+    });
+
+    it("can build the vault anew without the add-on, and this device follows", async () => {
+        const { ctx, raw, notices } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "none", copy: false });
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "vault-empty").open();
+        await settle();
+        const details = body().querySelector("details") as HTMLElement;
+        // An empty vault loses nothing: no confirmation needed
+        expect(details.textContent).toContain(firstLine("e2eeRecoverRebuildDescEmpty"));
+        await press(buttonIn(details, "e2eeRecoverRebuildPlainButton"));
+        await settle();
+
+        expect(raw.migrationService.startRebuild).toHaveBeenCalledWith("plain", null);
+        expect(raw.followPlainVault).toHaveBeenCalled();
+        expect(notices).toEqual(["noticeAddonStopped"]);
+    });
+
+    it("lets this device follow a vault made plain elsewhere", async () => {
+        const { ctx, raw } = makeCtx();
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "plain", copy: true });
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "made-plain").open();
+        await settle();
+        expect(body().textContent).not.toContain(t("e2eeRecoverRebuildSummary"));
+        await press(buttonIn(body(), "e2eeRecoverFollowButton"));
+        expect(raw.followPlainVault).toHaveBeenCalled();
+    });
+
+    it("tells the user to check the connection when the vault cannot be inspected", async () => {
+        const { ctx, raw } = makeCtx();
+        raw.vaultLockService.inspectVault.mockRejectedValue(new Error("offline"));
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "password-unknown").open();
+        await settle();
+        expect(body().textContent).toContain(firstLine("e2eeRecoverOffline"));
+        expect(body().querySelector("button:not(.modal-close-button)")).toBeNull();
+    });
+});
+
+describe("stop dialog", () => {
+    it("asks for the current password and the user's understanding first", async () => {
+        const { ctx, raw, notices, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        const m = new E2EEStopModal(ctx.app, ctx);
+        m.open();
+        const { el, button, passwords } = parts(m);
+        const stop = button("e2eeStopButton");
+        expect(el.textContent).toContain(firstLine("e2eeStopDesc"));
+        await type(passwords()[0], "wrong password here");
+        expect(stop.disabled).toBe(true);
+        await toggle(el.querySelector("input[type=checkbox]")!, true);
+        await press(stop);
+        expect(el.textContent).toContain(t("e2eeUnlockFailed"));
+        expect(raw.migrationService.startDecryption).not.toHaveBeenCalled();
+
+        await type(passwords()[0], GOOD);
+        await press(stop);
+        expect(raw.migrationService.startDecryption).toHaveBeenCalled();
+        expect(raw.migrationService.finalizeMigration).toHaveBeenCalledWith("plain-adapter");
+        expect(raw.followPlainVault).toHaveBeenCalled();
+        expect(notices).toEqual(["noticeAddonStopped"]);
+        expect(m.isOpen).toBe(false);
     });
 });

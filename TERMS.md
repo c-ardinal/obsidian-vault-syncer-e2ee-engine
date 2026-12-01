@@ -25,8 +25,8 @@ By installing the Engine (including by confirming these Additional Terms in Vaul
 ## 4. Passwords, recovery codes and the vault-lock file
 
 - Your encryption password, recovery code and the `vault-lock.vault` file are under your control alone. The developer never receives them and cannot reset or recover them.
-- If you lose both your password and your recovery code, or lose the `vault-lock.vault` file, your encrypted data cannot be decrypted by anyone, including the developer.
-- Once E2EE is enabled for a vault, it cannot be turned off from within Vault Syncer. To stop using it you must follow the recovery procedure described in the README.
+- If you lose both your password and your recovery code, or lose the `vault-lock.vault` file together with every copy of it kept by your devices and the recovery code, your encrypted data cannot be decrypted by anyone, including the developer.
+- E2EE can be stopped on an unlocked device with "Stop encryption" on the add-on's page. The cloud vault is then turned back into plain files, and the history kept while it was encrypted is not carried over. Building the vault anew from the recovery screen moves the old vault to the cloud storage's trash, where it is deleted after the period the cloud storage sets.
 
 ## 5. Limits of the protection
 
