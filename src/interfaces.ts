@@ -37,6 +37,29 @@ export interface SettingSection {
     isHidden?: (settings: any) => boolean;
 }
 
+/**
+ * What the cloud vault holds, as Vault Syncer can tell without a key.
+ * - lock: the vault-lock is there or not
+ * - data: no shared index ("none": empty or new), one readable as it is
+ *   ("plain": a vault without the add-on), or one that is not ("encrypted")
+ * - copy: this device keeps its own copy of a vault-lock
+ */
+export interface VaultInspection {
+    lock: "present" | "missing";
+    data: "none" | "plain" | "encrypted";
+    copy: boolean;
+}
+
+/** Decrypts with the key it holds */
+export interface VaultKeyHolder {
+    isChunkedFormat(data: ArrayBuffer): boolean;
+    decryptChunked(data: ArrayBuffer): Promise<ArrayBuffer>;
+    decryptFromBlob(blob: ArrayBuffer): Promise<ArrayBuffer>;
+}
+
+/** Whether a key opens the vault's files; "no-data" / "plain": nothing to tell it by */
+export type VaultKeyCheck = "match" | "mismatch" | "no-data" | "plain";
+
 export interface E2EEPluginContext {
     /** Obsidian App (for Modal constructor) */
     app: App;
@@ -65,7 +88,18 @@ export interface E2EEPluginContext {
     vaultLockService: {
         downloadLockFile(): Promise<string>;
         uploadLockFile(blob: string): Promise<void>;
+        /** What the cloud vault holds: its lock, its data, this device's copy of the lock */
+        inspectVault(): Promise<VaultInspection>;
+        /** Whether a key (this engine, or a probe) opens the vault's files */
+        checkKey(key: VaultKeyHolder): Promise<VaultKeyCheck>;
+        /** This device's copy of the vault-lock, if it keeps one */
+        loadCopy(): Promise<string | null>;
     };
+    /**
+     * The cloud vault no longer uses the add-on: this device stops using it too
+     * (forgets the key, the saved password and its copy of the lock).
+     */
+    followPlainVault(): Promise<void>;
     secureStorage: {
         setExtraSecret(key: string, value: string): Promise<void>;
         removeExtraSecret(key: string): Promise<void>;
@@ -74,6 +108,10 @@ export interface E2EEPluginContext {
         isMigrating: boolean;
         currentProgress: MigrationProgress | null;
         startMigration(hashedPassword: string): Promise<unknown>;
+        /** Stop using the add-on: the vault becomes one without it (run, then finalize) */
+        startDecryption(): Promise<unknown>;
+        /** Build the vault anew from this device's files (run, then finalize) */
+        startRebuild(target: "addon" | "plain", hashedPassword: string | null): Promise<unknown>;
         runMigration(
             adapter: unknown,
             onProgress: (p: MigrationProgress) => void,
@@ -96,6 +134,14 @@ export interface ICryptoEngine {
     unlockVault(encryptedBlob: string, password: string): Promise<void>;
     updatePassword(password: string): Promise<string>;
     isUnlocked(): boolean;
+    /** Forget the key: the vault is locked again. */
+    lockVault(): void;
+    /** Whether the text is a vault-lock of a format this engine reads (false: damaged). */
+    isLockFormatValid(blob: string): boolean;
+    /** A second engine with the key this lock opens with the password (throws when it does not). */
+    probeLock(blob: string, password: string): Promise<ICryptoEngine>;
+    /** A second engine with the key of a recovery code (throws on a malformed code). */
+    probeRecoveryCode(recoveryCode: string): Promise<ICryptoEngine>;
     /**
      * True after unlocking a lock file in the old (v1) format. The caller should
      * then re-save it: `uploadLockFile(await updatePassword(samePassword))`.
@@ -157,6 +203,12 @@ export interface ICryptoEngine {
     showPasswordChangeModal(ctx: E2EEPluginContext): void;
     showRecoveryExportModal(ctx: E2EEPluginContext): void;
     showRecoveryImportModal(ctx: E2EEPluginContext): void;
+    /** The recovery screen; without a situation, the vault's present state decides it */
+    showRecoveryOptionsModal(
+        ctx: E2EEPluginContext,
+        situation?: "lock-missing" | "vault-empty" | "lock-damaged" | "lock-mismatch" | "made-plain" | "password-unknown",
+    ): Promise<void>;
+    showStopModal(ctx: E2EEPluginContext): void;
     getSettingsSections(ctx: E2EEPluginContext): SettingSection[];
     /**
      * This add-on's settings page and actions. Vault Syncer lists the page under

@@ -31,7 +31,7 @@ Your cloud provider cannot read file contents. File and folder names, sizes and 
 
 ## ⌨️ Settings page and commands
 
-Once the E2EE Engine is installed, Vault Syncer's **Settings → Add-ons** lists a **Security (E2EE)** page (Vault Syncer 0.19 and later). It shows the encryption status and only the operations that apply right now (start, unlock, change password, recovery code, recover), plus the auto-unlock option.
+Once the E2EE Engine is installed, Vault Syncer's **Settings → Add-ons** lists a **Security (E2EE)** page (Vault Syncer 0.19 and later). It shows the encryption status and only the operations that apply right now (start, unlock, change password, recovery code, recover, other ways to open the vault, stop), plus the auto-unlock option.
 
 The same operations are also commands in Obsidian's command palette (command ids are unchanged, so existing hotkeys keep working):
 
@@ -41,7 +41,9 @@ The same operations are also commands in Obsidian's command palette (command ids
 | E2EE: Unlock Vault                     | Unlock a locked vault with your password    |
 | E2EE: Change Encryption Password       | Re-wrap master key with a new password (asks for the current one) |
 | E2EE: Show Recovery Code               | Display the recovery code and key fingerprint after the password is entered again |
-| E2EE: Recover Vault with Recovery Code | Restore vault access using a recovery code  |
+| E2EE: Recover Vault with Recovery Code | Restore vault access using a recovery code (checked against the vault's files first) |
+| E2EE: Other Ways to Open the Vault     | Every way back when the password is unknown or unlocking does not work |
+| E2EE: Stop Vault Encryption            | Turn the cloud vault back into plain files (asks for the current password) |
 
 ---
 
@@ -53,7 +55,7 @@ Installing the Engine means you agree to the [Additional Terms of Use](TERMS.md)
 
 ## 🚀 Installation
 
-Note: Once E2EE is enabled, it cannot be disabled. If you wish to continue using this plugin without E2EE, follow the [Recovery Procedure](#️-recovery-procedure).
+Note: Encryption can be stopped later with **Stop encryption** on the add-on's page (see [Stopping encryption](#stopping-encryption)).
 
 ### From Vault Syncer settings (recommended, works on mobile)
 
@@ -123,7 +125,7 @@ The file is not stored locally — it is located on cloud storage at:
 - **Encrypted**: the contents of every synced file, and Vault Syncer's index (file list and hashes).
 - **Not encrypted**: file and folder names and paths, file sizes (approximately), modification times, the number of files, and when they change. Do not put secrets in file names.
 - **Tampering**: changes to encrypted contents are detected. For large files, chunks that were reordered, dropped or taken from another file are detected too. For other files, someone who can write to your cloud storage could swap the encrypted contents of two files, or put back an older version, without it being detected.
-- **Changing the password does not change the master key.** Anyone who already has the old password together with an older copy of `vault-lock.vault` (cloud version history keeps it for about 30 days on Google Drive), or who has the recovery code, can still decrypt. The recovery code *is* the master key and never expires. If you think either leaked, re-create the vault with the [Recovery Procedure](#recovery-procedure) so a new master key is used.
+- **Changing the password does not change the master key.** Anyone who already has the old password together with an older copy of `vault-lock.vault` (cloud version history keeps it for about 30 days on Google Drive), or who has the recovery code, can still decrypt. The recovery code *is* the master key and never expires. If you think either leaked, [stop encryption](#stopping-encryption) and start it again, so that a new master key is used.
 - **Weak passwords**: anyone holding `vault-lock.vault` can test password guesses offline. PBKDF2 slows each guess, but a short or common password still falls quickly. Use a long passphrase.
 
 ---
@@ -147,9 +149,9 @@ The file is not stored locally — it is located on cloud storage at:
 - **Never forget your password**:
     - If you lose both your password and recovery code, encrypted data cannot be decrypted. Use the "Show Recovery Code" command to export a backup recovery code and store it in a safe place.
     - Even the developer cannot recover your data.
-- **Backup vault-lock.vault**:
-    - This file exists only on cloud storage. It is essential for decryption. If lost, your data cannot be recovered.
-    - Even the developer cannot recover your data.
+- **vault-lock.vault**:
+    - This file on cloud storage is needed to unlock. Each device that has been unlocked keeps a copy of it and puts it back when it goes missing; the recovery code also restores it.
+    - Without the password, the recovery code and any copy, even the developer cannot recover your data.
 - **Multi-device**:
     - All devices sharing the vault must use the same password. When E2EE is enabled on one device, others will be prompted to enter the password on next sync.
 
@@ -165,25 +167,22 @@ Before using this encryption software, please check the laws, regulations, and p
 
 ## ❗️ Troubleshooting
 
-### If you forgot your password / lost your recovery code / lost vault-lock.vault
+### Unlocking does not work (forgot the password, vault-lock.vault missing or damaged, vault folder deleted)
 
-Data on cloud storage **cannot be decrypted by any means**. As a result, features such as sync and revision history will not be available.
-If you wish to continue using this plugin without E2EE, follow the [Recovery Procedure](#️-recovery-procedure).
+Nothing on your device is lost. When the cloud vault cannot be unlocked the usual way, the unlock dialog shows the recovery screen instead. It explains what happened and offers every way back, the gentle ones first:
 
-### If you want to disable E2EE
+1. **Restore vault-lock from this device**: put this device's copy back (with the password you used before).
+2. **Use the recovery code**: set a new password with the recovery code. The code is checked against the vault's files first; a wrong code changes nothing.
+3. **From another device**: a device that is still unlocked can show the recovery code, and puts its copy of vault-lock back when it syncs. If you deleted the folder on Google Drive, restoring it from Drive's trash brings everything back.
+4. **Build the vault anew from this device** (last resort): with a new password, or without encryption. The old unreadable vault is moved to Google Drive's trash (deleted automatically after 30 days), history starts anew, and other devices ask before they follow.
 
-Once enabled, E2EE cannot be disabled.
-If you wish to continue using this plugin without E2EE, follow the [Recovery Procedure](#️-recovery-procedure).
+The same screen is on the add-on's page ("Other ways to open the vault") and in the command palette.
 
-### Recovery Procedure
+### Stopping encryption
 
-Note: Performing the following steps will result in the **loss of all Vault Syncer plugin-related data**, including plugin settings and file revision history.
+On an unlocked device, use **Stop encryption** on the add-on's page (asks for the current password). The cloud vault is turned back into plain files; the files on your devices do not change. History starts anew (older, encrypted history is not carried over). Other devices pause syncing and ask before they follow.
 
-1. Outside of Obsidian: Using a browser or cloud storage app, delete the Vault folder on cloud storage (under `ObsidianVaultSyncer` by default).
-2. In Obsidian, go to Settings > Community Plugins > Installed Plugins and uninstall Vault Syncer.
-3. Restart Obsidian.
-4. In Obsidian, go to Settings > Community Plugins > Browse and reinstall Vault Syncer.
-5. Log in from Vault Syncer settings and upload your Vault to cloud storage.
+Do not delete the vault folder on cloud storage to stop encryption: use Stop encryption instead.
 
 ---
 

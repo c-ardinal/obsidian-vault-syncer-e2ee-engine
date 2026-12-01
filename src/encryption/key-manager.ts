@@ -1,5 +1,6 @@
 import { VaultLockData, ICryptoEngine, SettingSection, E2EEPluginContext, AddonUiContributions, AddonUiHost } from "../interfaces";
 import { buildUiContributions } from "../ui/contributions";
+import { E2EEStopModal, E2EEVaultRecoveryModal, recoverySituation, type RecoverySituation } from "../ui/recovery";
 import { getStrings } from "../i18n";
 import {
     generateMasterKey,
@@ -30,6 +31,21 @@ import {
     E2EERecoveryImportModal,
 } from "../ui/modals";
 
+/** The master key a recovery code holds (the raw key, base64) */
+async function importRecoveryCode(recoveryCode: string): Promise<CryptoKey> {
+    let rawBytes: Uint8Array<ArrayBuffer>;
+    try {
+        rawBytes = Uint8Array.from(atob(recoveryCode.trim()), (c) => c.charCodeAt(0));
+    } catch {
+        throw new Error("Invalid recovery code.");
+    }
+    if (rawBytes.byteLength !== 32) throw new Error("Invalid recovery code length.");
+    return window.crypto.subtle.importKey(
+        "raw", rawBytes, { name: "AES-GCM", length: 256 },
+        true, ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+    );
+}
+
 export class MasterKeyManager implements ICryptoEngine {
     private masterKey: CryptoKey | null = null;
     private legacyLockUnlocked = false;
@@ -39,6 +55,50 @@ export class MasterKeyManager implements ICryptoEngine {
 
     isUnlocked(): boolean {
         return this.masterKey !== null;
+    }
+
+    /** Forget the key (the vault was built anew with another key elsewhere). */
+    lockVault(): void {
+        this.masterKey = null;
+        this.legacyLockUnlocked = false;
+    }
+
+    /**
+     * Whether the text is a vault-lock this engine can read at all (v2, or the
+     * old v1). False: the file is damaged; no password can open it. True says
+     * nothing about the password.
+     */
+    isLockFormatValid(blob: string): boolean {
+        const decodedLength = (b64: string): number => {
+            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) return -1;
+            try {
+                return atob(b64).length;
+            } catch {
+                return -1;
+            }
+        };
+        const text = blob.trim();
+        // salt + iv + tag at least, and some ciphertext
+        if (text.startsWith(LOCK_V2_PREFIX)) return decodedLength(text.slice(LOCK_V2_PREFIX.length)) > 16 + 12 + 16;
+        return decodedLength(text) > 12 + 16;
+    }
+
+    /**
+     * A second engine holding the key this lock opens with the (hashed)
+     * password: to check it against the vault's files before anything of this
+     * engine or of the vault changes. Throws on a wrong password.
+     */
+    async probeLock(blob: string, password: string): Promise<MasterKeyManager> {
+        const probe = new MasterKeyManager();
+        await probe.unlockVault(blob, password);
+        return probe;
+    }
+
+    /** A second engine holding the key of a recovery code (see probeLock). Throws on a malformed code. */
+    async probeRecoveryCode(recoveryCode: string): Promise<MasterKeyManager> {
+        const probe = new MasterKeyManager();
+        probe.masterKey = await importRecoveryCode(recoveryCode);
+        return probe;
     }
 
     async initializeNewVault(password: string): Promise<string> {
@@ -244,15 +304,7 @@ export class MasterKeyManager implements ICryptoEngine {
     }
 
     async recoverFromCode(recoveryCode: string, newPassword: string): Promise<string> {
-        const rawBytes = Uint8Array.from(atob(recoveryCode), c => c.charCodeAt(0));
-        if (rawBytes.byteLength !== 32) throw new Error("Invalid recovery code length.");
-
-        const restoredKey = await window.crypto.subtle.importKey(
-            "raw", rawBytes, { name: "AES-GCM", length: 256 },
-            true, ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-        );
-
-        this.masterKey = restoredKey;
+        this.masterKey = await importRecoveryCode(recoveryCode);
 
         const hashedPassword = await hashPassword(newPassword);
         return this.updatePassword(hashedPassword);
@@ -285,6 +337,17 @@ export class MasterKeyManager implements ICryptoEngine {
 
     showRecoveryImportModal(ctx: E2EEPluginContext): void {
         new E2EERecoveryImportModal(ctx.app, ctx).open();
+    }
+
+    /** Every way back when the usual unlock does not apply, for the vault's present state */
+    async showRecoveryOptionsModal(ctx: E2EEPluginContext, situation?: RecoverySituation): Promise<void> {
+        const found = situation ?? (await recoverySituation(ctx).catch(() => null)) ?? "password-unknown";
+        new E2EEVaultRecoveryModal(ctx.app, ctx, found).open();
+    }
+
+    /** Stop using the add-on: the cloud vault becomes plain (asks for the password first) */
+    showStopModal(ctx: E2EEPluginContext): void {
+        new E2EEStopModal(ctx.app, ctx).open();
     }
 
     /** Settings page and actions shown by Vault Syncer (see src/ui/contributions.ts). */

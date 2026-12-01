@@ -67,6 +67,23 @@ export function buildUiContributions(
             isAvailable: () => enabled() && !unlocked(),
             run: () => engine.showRecoveryImportModal(ctx),
         },
+        {
+            id: "e2ee-recovery-options",
+            label: t("labelE2EERecoveryOptions"),
+            description: t("e2eeActionRecoveryOptionsDesc"),
+            buttonText: t("e2eeActionRecoveryOptionsButton"),
+            isAvailable: () => enabled() && !unlocked(),
+            run: () => engine.showRecoveryOptionsModal(ctx),
+        },
+        {
+            id: "e2ee-stop",
+            label: t("labelE2EEStop"),
+            description: t("e2eeActionStopDesc"),
+            buttonText: t("e2eeActionStopButton"),
+            style: "warning",
+            isAvailable: () => enabled() && unlocked(),
+            run: () => engine.showStopModal(ctx),
+        },
     ];
 
     /** Row names on the page are shorter than the command names ("E2EE: ..."). */
@@ -76,6 +93,8 @@ export function buildUiContributions(
         "e2ee-change-password": t("e2eeActionChangePasswordName"),
         "e2ee-show-recovery": t("e2eeActionShowRecoveryName"),
         "e2ee-recover": t("e2eeActionRecoverName"),
+        "e2ee-recovery-options": t("e2eeActionRecoveryOptionsName"),
+        "e2ee-stop": t("e2eeActionStopName"),
     };
     const actionRow = (id: string): AddonSettingItem => ({
         key: `_action_${id}`,
@@ -124,6 +143,7 @@ export function buildUiContributions(
                             actionRow("e2ee-change-password"),
                             actionRow("e2ee-show-recovery"),
                             actionRow("e2ee-recover"),
+                            actionRow("e2ee-recovery-options"),
                             {
                                 key: "e2eeAutoUnlock",
                                 type: "toggle",
@@ -131,6 +151,13 @@ export function buildUiContributions(
                                 desc: t("settingE2EEAutoUnlockDesc"),
                                 isHidden: () => !enabled(),
                             },
+                            {
+                                key: "_subheader_e2ee_stop",
+                                type: "subheader",
+                                label: t("e2eeSubheaderStop"),
+                                isHidden: () => !enabled() || !unlocked(),
+                            },
+                            actionRow("e2ee-stop"),
                         ],
                     },
                 ],
