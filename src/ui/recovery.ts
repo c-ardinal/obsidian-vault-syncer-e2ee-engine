@@ -153,7 +153,14 @@ export class E2EEVaultRecoveryModal extends Modal {
                             showError(this.t("e2eeUnlockFailed"));
                             return;
                         }
-                        if ((await this.ctx.vaultLockService.checkKey(probe)) === "mismatch") {
+                        const check = await this.ctx.vaultLockService.checkKey(probe);
+                        if (check === "plain") {
+                            // Made plain elsewhere meanwhile: a lock must not go into it
+                            this.situation = "made-plain";
+                            await this.render();
+                            return;
+                        }
+                        if (check === "mismatch") {
                             showError(this.t("e2eeRecoverCopyMismatch"));
                             return;
                         }

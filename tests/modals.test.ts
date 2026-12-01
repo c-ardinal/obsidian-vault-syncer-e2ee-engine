@@ -593,6 +593,26 @@ describe("recovery screen", () => {
         expect(notices).toEqual(["noticeE2EELockRestored"]);
     });
 
+    it("never puts the copy into a vault made plain elsewhere meanwhile", async () => {
+        const { ctx, raw, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: true });
+        raw.vaultLockService.loadCopy.mockResolvedValue("copy-blob");
+        new E2EEVaultRecoveryModal(ctx.app, ctx, "lock-missing").open();
+        await settle();
+        const box = sectionOf("e2eeRecoverCopyTitle");
+        raw.vaultLockService.checkKey.mockResolvedValueOnce("plain");
+        raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "plain", copy: true });
+        await type(box.querySelector("input[type=password]")!, GOOD);
+        await press(buttonIn(box, "e2eeRecoverCopyButton"));
+        await settle();
+
+        expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
+        expect(raw.cryptoEngine.unlockVault).not.toHaveBeenCalled();
+        expect(body().textContent).toContain(firstLine("e2eeRecoverIntro_made-plain"));
+        expect(buttonIn(body(), "e2eeRecoverFollowButton")).toBeTruthy();
+    });
+
     it("writes a new lock only with a recovery code that opens the vault's files", async () => {
         const { ctx, raw, notices } = makeCtx();
         raw.vaultLockService.inspectVault.mockResolvedValue({ lock: "missing", data: "encrypted", copy: false });
