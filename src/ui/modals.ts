@@ -387,6 +387,12 @@ export class E2EEUnlockModal extends Modal {
                             blob,
                             hashedPassword,
                         );
+                        // Opened with the password: this device's copy from now on (a lock
+                        // only read is not kept, it may be one this device cannot open).
+                        // The copy is a reserve: failing to save it is not a failed unlock.
+                        await this.ctx.vaultLockService.keepOpenedCopy(blob).catch((err) =>
+                            this.ctx.log(`E2EE: could not keep this device's copy of the vault-lock: ${err}`, "warn"),
+                        );
                         // Old (v1) lock files use a fast, unsalted outer key that allows
                         // offline password guessing. Re-save in the v2 format once unlocked.
                         if (this.ctx.cryptoEngine.needsLockMigration?.()) {

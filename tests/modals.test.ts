@@ -60,8 +60,11 @@ function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
         saveSettings: vi.fn(async () => {}),
         refreshSettingsUI: vi.fn(),
         cryptoEngine: {
-            unlockVault: vi.fn(async (_blob: string, pw: string) => {
-                if (pw !== unlockWith) throw new Error("wrong password");
+            unlockVault: vi.fn(async (blob: string, pw: string) => {
+                // A lock a recovery code built opens with its own new password
+                if (blob.startsWith("recovered:") ? !blob.endsWith(`:${pw}`) : pw !== unlockWith) {
+                    throw new Error("wrong password");
+                }
             }),
             needsLockMigration: vi.fn(() => false),
             updatePassword: vi.fn(async (pw: string) => `lock-for:${pw}`),
@@ -77,7 +80,7 @@ function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
             }),
             probeRecoveryCode: vi.fn(async (code: string) => {
                 if (!/^[A-Za-z0-9+/]{43}=$/.test(code)) throw new Error("not a code");
-                return { key: `key-of:${code}` };
+                return { key: `key-of:${code}`, updatePassword: async (pw: string) => `recovered:${code}:${pw}` };
             }),
             lockVault: vi.fn(),
             showRecoveryOptionsModal: vi.fn(async (c: E2EEPluginContext, situation?: string) => {
@@ -90,6 +93,7 @@ function makeCtx(over: { autoUnlock?: boolean; interrupted?: boolean } = {}) {
             inspectVault: vi.fn(async () => ({ lock: "present", data: "encrypted", copy: false })),
             checkKey: vi.fn(async (_k: unknown) => "match"),
             loadCopy: vi.fn(async (): Promise<string | null> => null),
+            keepOpenedCopy: vi.fn(async (_b: string) => {}),
         },
         followPlainVault: vi.fn(async () => {}),
         secureStorage: {
@@ -279,6 +283,8 @@ describe("unlock dialog", () => {
 
         const hashed = await hashPassword(GOOD);
         expect(raw.cryptoEngine.unlockVault).toHaveBeenCalledWith("lock-blob", hashed);
+        // Opened with the password: kept as this device's copy
+        expect(raw.vaultLockService.keepOpenedCopy).toHaveBeenCalledWith("lock-blob");
         expect(notices).toEqual(["e2eeUnlockSuccess"]);
         expect(raw.settings.e2eeAutoUnlock).toBe(true);
         expect(secrets.get("e2ee-password")).toBe(hashed);
@@ -292,6 +298,19 @@ describe("unlock dialog", () => {
         await toggle(p.el.querySelector("input[type=checkbox]")!, false);
         await press(p.button("e2eeUnlockButton"));
         expect(secrets.has("e2ee-password")).toBe(false);
+    });
+
+    it("a copy that cannot be saved does not fail the unlock", async () => {
+        const { ctx, raw, notices, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.vaultLockService.keepOpenedCopy.mockRejectedValueOnce(new Error("disk full"));
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        const { button, passwords } = parts(m);
+        await type(passwords()[0], GOOD);
+        await press(button("e2eeUnlockButton"));
+        expect(notices).toEqual(["e2eeUnlockSuccess"]);
+        expect(m.isOpen).toBe(false);
     });
 
     it("re-saves an old (v1) lock file in the current format", async () => {
@@ -420,10 +439,31 @@ describe("recovery dialogs", () => {
         expect(restore.disabled).toBe(false);
         await press(restore);
 
-        expect(raw.cryptoEngine.recoverFromCode).toHaveBeenCalledWith(CODE, GOOD);
-        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith(`recovered:${CODE}:${GOOD}`);
+        const hashed = await hashPassword(GOOD);
+        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith(`recovered:${CODE}:${hashed}`);
+        expect(raw.cryptoEngine.unlockVault).toHaveBeenCalledWith(`recovered:${CODE}:${hashed}`, hashed);
         expect(notices).toEqual(["noticeE2EERecoveryComplete"]);
         expect(m.isOpen).toBe(false);
+    });
+
+    // External audit 2026-12-08 (C-04): the engine took the code's key before the
+    // lock holding it was written; a failed write left it encrypting with that key.
+    it("takes the code's key only once the new lock is written", async () => {
+        const { ctx, raw, notices } = makeCtx();
+        raw.vaultLockService.checkKey.mockResolvedValue("no-data");
+        raw.vaultLockService.uploadLockFile.mockRejectedValueOnce(new Error("offline"));
+        const m = new E2EERecoveryImportModal(ctx.app, ctx);
+        m.open();
+        const { el, button, passwords } = parts(m);
+        const [pw, confirm] = passwords();
+        await type(pw, GOOD);
+        await type(confirm, GOOD);
+        await type(el.querySelector("textarea")!, CODE);
+        await press(button("e2eeRecoveryRestoreButton"));
+
+        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalled();
+        expect(raw.cryptoEngine.unlockVault).not.toHaveBeenCalled();
+        expect(notices).not.toContain("noticeE2EERecoveryComplete");
     });
 
     it("shows the code only after the password is entered again", async () => {
@@ -628,12 +668,12 @@ describe("recovery screen", () => {
         await type(box.querySelector("textarea")!, OTHER);
         await press(restore);
         expect(box.textContent).toContain(t("e2eeRecoverCodeMismatch"));
-        expect(raw.cryptoEngine.recoverFromCode).not.toHaveBeenCalled();
+        expect(raw.cryptoEngine.unlockVault).not.toHaveBeenCalled();
         expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
 
         await type(box.querySelector("textarea")!, CODE);
         await press(restore);
-        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith(`recovered:${CODE}:${GOOD}`);
+        expect(raw.vaultLockService.uploadLockFile).toHaveBeenCalledWith(`recovered:${CODE}:${await hashPassword(GOOD)}`);
         expect(notices).toEqual(["noticeE2EERecoveryComplete"]);
     });
 
@@ -649,7 +689,7 @@ describe("recovery screen", () => {
         await type(el.querySelector("textarea")!, OTHER);
         await press(button("e2eeRecoveryRestoreButton"));
 
-        expect(raw.cryptoEngine.recoverFromCode).not.toHaveBeenCalled();
+        expect(raw.cryptoEngine.unlockVault).not.toHaveBeenCalled();
         expect(raw.vaultLockService.uploadLockFile).not.toHaveBeenCalled();
         expect(el.textContent).toContain(t("e2eeRecoverCodeMismatch"));
         expect(m.isOpen).toBe(true);
