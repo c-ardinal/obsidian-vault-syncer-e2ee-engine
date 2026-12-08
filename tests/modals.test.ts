@@ -300,6 +300,19 @@ describe("unlock dialog", () => {
         expect(secrets.has("e2ee-password")).toBe(false);
     });
 
+    it("a copy that cannot be saved does not fail the unlock", async () => {
+        const { ctx, raw, notices, acceptPassword } = makeCtx();
+        await acceptPassword(GOOD);
+        raw.vaultLockService.keepOpenedCopy.mockRejectedValueOnce(new Error("disk full"));
+        const m = new E2EEUnlockModal(ctx.app, ctx);
+        m.open();
+        const { button, passwords } = parts(m);
+        await type(passwords()[0], GOOD);
+        await press(button("e2eeUnlockButton"));
+        expect(notices).toEqual(["e2eeUnlockSuccess"]);
+        expect(m.isOpen).toBe(false);
+    });
+
     it("re-saves an old (v1) lock file in the current format", async () => {
         const { ctx, raw, acceptPassword } = makeCtx();
         await acceptPassword(GOOD);
