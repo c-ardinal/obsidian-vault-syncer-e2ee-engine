@@ -49,12 +49,17 @@ export async function recoverWithCheckedCode(
     }
     const check = await ctx.vaultLockService.checkKey(probe);
     if (check === "mismatch" || check === "plain") return "mismatch";
-    const blob = await ctx.cryptoEngine.recoverFromCode(code, newPassword);
+    const hashed = await hashPassword(newPassword);
+    // The lock is built by the probe; this engine takes the key only once that lock
+    // is written. Taken first, a failed write left this device encrypting with a key
+    // the vault's lock does not hold (unchecked when the vault has no files yet).
+    const blob = await probe.updatePassword(hashed);
     await ctx.vaultLockService.uploadLockFile(blob);
+    await ctx.cryptoEngine.unlockVault(blob, hashed);
     if (ctx.secureStorage) {
         await ctx.secureStorage.removeExtraSecret("e2ee-password").catch(() => {});
         if (ctx.settings.e2eeAutoUnlock) {
-            await ctx.secureStorage.setExtraSecret("e2ee-password", await hashPassword(newPassword)).catch(() => {});
+            await ctx.secureStorage.setExtraSecret("e2ee-password", hashed).catch(() => {});
         }
     }
     await ctx.log("E2EE: the vault-lock was written anew with a recovery code.", "warn");
